@@ -21,8 +21,10 @@
 
 ### 数据结构
 
-- **自研哈希表**（`dict`）：djb2 + 链地址法，负载因子 >0.75 自动扩容，
+- **自研哈希表**（`dict`）：**xxHash32** + 链地址法，负载因子 >0.75 自动扩容，
   值二进制安全
+- **SDS 键**：key 头部缓存长度（`sds`），取长度 O(1)，比较先比长度再 `memcmp`，
+  消除热路径上的 `strlen`/`strcmp` 线性扫描
 - **数据表与过期表分离**（对齐真 Redis `db->expires` 设计），删除路径
   两表成对维护
 
@@ -37,20 +39,33 @@
 | `EXPIRE key seconds` | 设置过期；`0`/负数立即删除；非整数报错 |
 | `TTL key` | 剩余秒数（毫秒四舍五入）；无过期 `-1`，不存在/已过期 `-2`（TTL 触发惰性回收） |
 | `ECHO msg` | 原样回显（`redis-cli --pipe` 探活依赖） |
+| `INFO` | 返回 keys/expires/累计命令数/过期数/连接数/当前 QPS |
 
-### 过期机制（惰性删除）
+命令调度采用**命令表 + 哈希 O(1) 路由**：每个命令一个 handler 登记进静态命令表
+（带 `min_argc` 元数据），启动时加载进哈希；`dispatch` 以命令名 O(1) 查到 handler，
+统一做参数校验后调用。新增命令只需写一个函数 + 表里加一行。
 
-GET / EXPIRE / TTL 入口前检查过期表，`expire_at <= now` 即同步删除
-数据表 + 过期表记录（stats 里 `expired` 计数）。未过期 key 只多一次哈希
-探测，**零定时器**。语义与真 Redis 对齐：TTL 秒数四舍五入、
-`EXPIRE k 0` 立即删、`SET` 清 TTL、`EXPIRE` 覆盖旧过期。
+### 过期机制（惰性删除 + 定期抽样扫描）
+
+**惰性删除**：GET / EXPIRE / TTL 入口前检查过期表，`expire_at <= now` 即同步删除
+数据表 + 过期表记录。未过期 key 只多一次哈希探测，**零定时器**。
+
+**定期抽样扫描**（对齐 Redis `activeExpireCycle`）：惰性删除覆盖不到
+"过期后无人访问的冷 key"，故每轮主循环随机抽样检查约 20 个过期 key，
+**过期比例 >25% 则循环再采样**，主动回收冷 key 内存。语义与真 Redis 对齐：
+TTL 秒数四舍五入、`EXPIRE k 0` 立即删、`SET` 清 TTL、`EXPIRE` 覆盖旧过期。
 
 ### 网络模型
 
 - Linux **epoll 事件循环**，单线程无锁（对齐真 Redis 架构）
 - **ET 边沿触发 + 全量排空**：读到 `EAGAIN` 才算处理完，连接保留等待
   下一个事件（`EAGAIN ≠ EOF`，ET 编程的关键陷阱）
-- 非阻塞 IO，`write_all` 遇 `EAGAIN` 用 `poll(EPOLLOUT)` 续写
+- **非阻塞 IO + 写事件驱动发送**：每个连接挂独立输出缓冲（`wb`），
+  写满（`EAGAIN`）时把剩余数据存入 `wb` 并注册 `EPOLLOUT`，**立刻返回处理别的连接**；
+  `EPOLLOUT` 到来再续发，发空撤销登记——**避免慢客户端拖死整个单线程服务**
+- **协议层 argv 内存池**：`resp_parse` 每命令的 `argv[]`/`argv_len[]`/`se[]`
+  从连接私有的重置式 arena 切配复用，消除逐命令 `malloc`/`free`；
+  payload 仍零拷贝（只池化元数据数组）
 
 ## 快速开始
 
@@ -103,12 +118,12 @@ cat data.txt | redis-cli -p 7777 --pipe
 ## 项目结构
 
 ```
-src/server.c          epoll 事件循环 + 命令分发（7 个命令）
-src/resp.c/.h         RESP2 增量解析器 + 回复序列化
-src/dict.c/.h         哈希表键空间（djb2 + 链地址法 + 扩容）
+src/server.c          epoll 事件循环 + 命令表哈希路由（8 个命令）+ 写事件驱动 + 定期过期扫描
+src/resp.c/.h         RESP2 增量解析器（argv 内存池）+ 回复序列化
+src/dict.c/.h         哈希表键空间（xxHash32 + SDS 键 + 链地址法 + 扩容）
 src/echo_server.c     M0 底座：可切换 ET/LT 的 echo server（事件循环验证）
 tests/                原生 socket 自测（python）+ redis-cli 互操作（shell）
-docs/                 内部文档（里程碑验收记录、面试检验清单）
+docs/                 内部文档（里程碑验收、面试检验清单、迭代设计总结）
 ```
 
 ## 开发状态
@@ -116,6 +131,14 @@ docs/                 内部文档（里程碑验收记录、面试检验清单�
 M0–M2 已完成：自测 26/26 全绿，真机 redis-cli 互操作与 Redis 7.0.15 语义
 对拍对齐。M3（AOF 持久化）、M4（`redis-benchmark` 对拍）规划中。
 详细验收数据见 [`docs/开发里程碑与验收.md`](docs/开发里程碑与验收.md)。
+
+在 M2 基础上完成一轮**生产化加固**（详见
+[`docs/本次迭代设计与实现总结.md`](docs/本次迭代设计与实现总结.md)）：
+
+- **命令调度**：if-else 链 → 命令表 + 哈希 O(1) 路由，新增 `INFO`（共 8 个命令）
+- **写路径**：`poll` 原地等 → per-Conn 输出缓冲 + `EPOLLOUT` 事件驱动，慢客户端不再拖死主线程
+- **过期**：惰性删除 → 惰性 + 定期抽样扫描（冷 key 内存主动回收）
+- **性能**：协议层 argv 内存池、SDS 键（O(1) 取长度）、xxHash32 替换 djb2
 
 ## License
 
