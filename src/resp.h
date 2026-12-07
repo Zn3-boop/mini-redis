@@ -9,6 +9,13 @@ typedef struct {
     char  *buf;   /* 累积缓冲 */
     size_t len;   /* 已填充字节 */
     size_t cap;
+    /* argv 内存池（重置式 arena）：resp_parse 每命令需要 argv[]/argv_len[]/
+     * se[] 这类"元数据数组"，原来逐命令 malloc/free，高 QPS 下分配器压力大。
+     * 这里预分配一块，每命令从池里切，用完 offset 归零复用，免 malloc。
+     * 注意：payload 不进池——argv 仍零拷贝指向 buf 内部，池只存指针数组。 */
+    char  *pool;
+    size_t pool_cap;
+    size_t pool_off;
 } RespBuf;
 
 typedef struct {
@@ -20,6 +27,7 @@ typedef struct {
 
 enum { RESP_OK = 0, RESP_NEED_MORE = 1, RESP_PROTOCOL_ERROR = -1 };
 
+void resp_buf_init(RespBuf *rb);                           /* 初始化（含 argv 池） */
 int  resp_append(RespBuf *rb, const char *data, size_t n); /* 追加网络数据 */
 int  resp_parse(RespBuf *rb, RespCmd *cmd);                /* 尝试解析一个命令 */
 void resp_consume(RespBuf *rb, size_t consumed);           /* 丢弃已消费字节 */

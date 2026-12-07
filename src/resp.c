@@ -20,6 +20,37 @@ static int rb_grow(RespBuf *rb, size_t need) {
     return 0;
 }
 
+/* === argv 内存池（重置式 arena）===
+ * 高 QPS 下 resp_parse 每命令要 malloc argv[]/argv_len[]/se[]，
+ * 分配器压力大（锁、碎片、syscall）。这里预分配一块，每命令从池里切，
+ * 用完 offset 归零复用，免掉逐命令 malloc/free。池只存元数据数组，
+ * payload 仍零拷贝指向 rb->buf 内部，不搬数据。 */
+#define RESP_POOL_CHUNK 4096
+
+/* 从池里切 sz 字节（8 字节对齐）；不够则扩容池。返回 NULL = OOM。 */
+static void *pool_alloc(RespBuf *rb, size_t sz) {
+    size_t need = (sz + 7) & ~(size_t)7;              /* 8 字节对齐 */
+    if (rb->pool_off + need > rb->pool_cap) {
+        size_t ncap = rb->pool_cap ? rb->pool_cap * 2 : RESP_POOL_CHUNK;
+        while (ncap < rb->pool_off + need) ncap *= 2;
+        char *np = realloc(rb->pool, ncap);
+        if (!np) return NULL;
+        rb->pool = np;
+        rb->pool_cap = ncap;
+    }
+    void *p = rb->pool + rb->pool_off;
+    rb->pool_off += need;
+    return p;
+}
+
+/* 每条命令解析前调用：offset 归零，上一条命令的元数据数组即被复用。
+ * 安全前提：argv 指针在本次 resp_parse 返回后、下一次解析前就用完（server.c 如此）。 */
+static void pool_reset(RespBuf *rb) { rb->pool_off = 0; }
+
+void resp_buf_init(RespBuf *rb) {
+    memset(rb, 0, sizeof *rb);
+}
+
 int resp_append(RespBuf *rb, const char *data, size_t n) {
     if (rb_grow(rb, rb->len + n) < 0) return -1;
     memcpy(rb->buf + rb->len, data, n);
@@ -38,8 +69,11 @@ void resp_consume(RespBuf *rb, size_t consumed) {
 
 void resp_free(RespBuf *rb) {
     free(rb->buf);
+    free(rb->pool);   /* 释放 argv 内存池 */
     rb->buf = NULL;
+    rb->pool = NULL;
     rb->len = rb->cap = 0;
+    rb->pool_cap = rb->pool_off = 0;
 }
 
 /* 从 pos 起找 \r\n，找到则 *n = 行内容长度并返回 0；未找到返回 1 */
@@ -109,11 +143,9 @@ static int resp_parse_inline(RespBuf *rb, RespCmd *cmd) {
             return RESP_PROTOCOL_ERROR; /* 参数超限 */
     }
 
-    cmd->argv = malloc(sizeof(char *) * (size_t)argc);
-    cmd->argv_len = malloc(sizeof(size_t) * (size_t)argc);
+    cmd->argv = pool_alloc(rb, sizeof(char *) * (size_t)argc);
+    cmd->argv_len = pool_alloc(rb, sizeof(size_t) * (size_t)argc);
     if (!cmd->argv || !cmd->argv_len) {
-        free(cmd->argv);
-        free(cmd->argv_len);
         return RESP_PROTOCOL_ERROR;
     }
     for (int k = 0; k < argc; k++) {
@@ -131,6 +163,7 @@ int resp_parse(RespBuf *rb, RespCmd *cmd) {
     cmd->argv_len = NULL;
     cmd->argc = 0;
     cmd->consumed = 0;
+    pool_reset(rb);   /* 每命令复用池：上一条命令的 argv[]/argv_len[]/se[] 到此生命周期结束 */
 
     if (rb->len < 1) return RESP_NEED_MORE;
     if (rb->buf[0] != '*') return resp_parse_inline(rb, cmd);
@@ -144,32 +177,27 @@ int resp_parse(RespBuf *rb, RespCmd *cmd) {
 
     /* se[i*2]   = 第 i 个参数的 payload 起点
      * se[i*2+1] = 第 i 个参数 payload 结尾的 '\r' 位置 */
-    size_t *se = malloc(sizeof(size_t) * (size_t)argc * 2);
+    size_t *se = pool_alloc(rb, sizeof(size_t) * (size_t)argc * 2);
     if (!se) return RESP_PROTOCOL_ERROR;
 
     for (long i = 0; i < argc; i++) {
         if (rb->len <= pos || rb->buf[pos] != '$') {
-            free(se);
             return RESP_PROTOCOL_ERROR;
         }
         pos++;
         size_t bl;
         if (scan_crlf(rb, pos, &bl) != 0) {
-            free(se);
             return RESP_NEED_MORE;
         }
         long blen;
         if (parse_ll(rb->buf + pos, bl, &blen) != 0 || blen < 0 || blen > RESP_MAX_BULK) {
-            free(se);
             return RESP_PROTOCOL_ERROR;
         }
         pos += bl + 2;
         if (rb->len < pos + (size_t)blen + 2) {
-            free(se);
             return RESP_NEED_MORE;
         }
         if (rb->buf[pos + blen] != '\r' || rb->buf[pos + blen + 1] != '\n') {
-            free(se);
             return RESP_PROTOCOL_ERROR;
         }
         se[i * 2] = pos;
@@ -179,12 +207,9 @@ int resp_parse(RespBuf *rb, RespCmd *cmd) {
 
     /* 整个命令已完整：把每个 payload 结尾的 '\r' 改写为 '\0'，
      * argv 直接指向缓冲内的 NUL 结尾字符串（零拷贝）。 */
-    cmd->argv = malloc(sizeof(char *) * (size_t)argc);
-    cmd->argv_len = malloc(sizeof(size_t) * (size_t)argc);
+    cmd->argv = pool_alloc(rb, sizeof(char *) * (size_t)argc);
+    cmd->argv_len = pool_alloc(rb, sizeof(size_t) * (size_t)argc);
     if (!cmd->argv || !cmd->argv_len) {
-        free(cmd->argv);
-        free(cmd->argv_len);
-        free(se);
         return RESP_PROTOCOL_ERROR;
     }
     for (long i = 0; i < argc; i++) {
@@ -194,7 +219,6 @@ int resp_parse(RespBuf *rb, RespCmd *cmd) {
     }
     cmd->argc = (size_t)argc;
     cmd->consumed = pos;
-    free(se);
     return RESP_OK;
 }
 
