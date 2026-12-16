@@ -111,6 +111,7 @@ cat data.txt | redis-cli -p 7777 --pipe
 |------|------|
 | `make test` | M1 协议（12 用例）+ M2 过期（14 用例）原生 socket 自测 |
 | `make test-m0` | M0 epoll echo 压测回归（30 并发 × 40 轮） |
+| `make test-prod` | 生产化加固实测：慢客户端 2MB 堆积期并发 PING 延迟 + 30 冷 key 后台回收（输出 p50/p95，p95 > 20ms 判 FAIL） |
 | `bash tests/m1_interop_test.sh` | 真机 redis-cli 互操作验收 |
 | `bash tests/m2_interop_test.sh` | redis-cli TTL/过期互操作验收 |
 | `bash tests/pre_push_verify.sh` | 公开前一键验收 + 状态快照 |

@@ -112,8 +112,8 @@ def main() -> int:
 
         total = CONCURRENT * ROUNDS + BIG_CLIENTS
         ok = total - len(failures)
-        log(f"mode={args.mode} concurrent={CONCURRENT} rounds={CONCURRENT*ROUNDS} "
-            f"big_packets={BIG_CLIENTS}")
+        log(f"mode={args.mode} concurrent={CONCURRENT} rounds={ROUNDS} "
+            f"requests={total} big_packets={BIG_CLIENTS}")
         log(f"PASS {ok}/{total}  FAIL {len(failures)}  elapsed={elapsed:.2f}s")
         for f in failures[:20]:
             log(f"  - {f}")
