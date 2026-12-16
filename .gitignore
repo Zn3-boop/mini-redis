@@ -4,3 +4,7 @@ mini-redis
 *.a
 __pycache__/
 *.pyc
+
+# 面试准备/检验类文档只留在本地，不进公开仓库
+docs/面试*
+*面试*.md
