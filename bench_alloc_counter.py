@@ -2,7 +2,8 @@
 """分配计数器对比：BEFORE vs AFTER，用 Python patch 避免 sed 转义问题"""
 import subprocess, sys, os, time, signal
 
-os.chdir("/mnt/d/mini-redis")
+# 仓库根目录 = 本脚本所在目录（不写死 /mnt/d/mini-redis，clone 下来即可跑）
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 PORT = 7779
 N_CMDS = 100000
 
@@ -141,15 +142,18 @@ print(f" 负载：{N_CMDS} x bulk SET (RESP *3, 3-arg)")
 print("=" * 50)
 
 print("\n--- BEFORE (1993d22, malloc/free per cmd) ---")
-patch_and_build("before")
-run_workload("before")
+try:
+    patch_and_build("before")
+    run_workload("before")
 
-print("\n--- AFTER (HEAD, argv arena pool) ---")
-patch_and_build("after")
-run_workload("after")
-
-print()
-restore()
+    print("\n--- AFTER (HEAD, argv arena pool) ---")
+    patch_and_build("after")
+    run_workload("after")
+finally:
+    # 本脚本会临时 git checkout 改写 src/ 并打补丁，必须无条件还原，
+    # 否则中途异常会把脏源码留在工作区。
+    print()
+    restore()
 
 print("=" * 50)
 print(f" BEFORE: 3 mallocs/cmd × {N_CMDS} cmds = ~{N_CMDS * 3} parse_mallocs")
