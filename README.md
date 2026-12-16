@@ -125,7 +125,7 @@ src/dict.c/.h         哈希表键空间（xxHash32 + SDS 键 + 链地址法 + �
 src/echo_server.c     M0 底座：可切换 ET/LT 的 echo server（事件循环验证）
 tests/                原生 socket 自测（python）+ redis-cli 互操作（shell）
 bench_alloc_counter.py  argv 池分配计数器对比（确定性指标，可复跑）
-docs/                 内部文档（里程碑验收、面试检验清单、迭代设计总结、开发环境踩坑）
+docs/                 内部文档（里程碑验收、迭代设计总结、开发环境踩坑）
 ```
 
 ## 开发状态
