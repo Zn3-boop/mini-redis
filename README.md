@@ -2,8 +2,8 @@
 
 用 C 从零实现的最小 Redis 兼容服务端。目标是**与真 Redis 互操作**：可以
 直接用 `redis-cli` / `redis-benchmark` 连上来用，命令语义与 Redis 7.0.15
-做过逐项对拍对齐。零第三方依赖，关键设计处均有注释与验收证据（内部文档见
-[`docs/`](docs/)）。
+做过逐项对拍对齐。零第三方依赖，关键设计处均有代码注释与可复跑的验收脚本
+（见 [测试](#测试) 一节）。
 
 ## 功能特性
 
@@ -125,17 +125,15 @@ src/dict.c/.h         哈希表键空间（xxHash32 + SDS 键 + 链地址法 + �
 src/echo_server.c     M0 底座：可切换 ET/LT 的 echo server（事件循环验证）
 tests/                原生 socket 自测（python）+ redis-cli 互操作（shell）
 bench_alloc_counter.py  argv 池分配计数器对比（确定性指标，可复跑）
-docs/                 内部文档（里程碑验收、迭代设计总结、开发环境踩坑）
 ```
 
 ## 开发状态
 
 M0–M2 已完成：自测 26/26 全绿，真机 redis-cli 互操作与 Redis 7.0.15 语义
 对拍对齐。M3（AOF 持久化）、M4（`redis-benchmark` 对拍）规划中。
-详细验收数据见 [`docs/开发里程碑与验收.md`](docs/开发里程碑与验收.md)。
+验收数据由 `tests/` 下的脚本直接产出（`make test-prod` 会打印 p50/p95）。
 
-在 M2 基础上完成一轮**生产化加固**（详见
-[`docs/本次迭代设计与实现总结.md`](docs/本次迭代设计与实现总结.md)）：
+在 M2 基础上完成一轮**生产化加固**：
 
 - **命令调度**：if-else 链 → 命令表 + 哈希 O(1) 路由，新增 `INFO`（共 8 个命令）
 - **写路径**：`poll` 原地等 → per-Conn 输出缓冲 + `EPOLLOUT` 事件驱动，慢客户端不再拖死主线程
