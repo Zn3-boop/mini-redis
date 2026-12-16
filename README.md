@@ -109,12 +109,25 @@ cat data.txt | redis-cli -p 7777 --pipe
 
 | 命令 | 内容 |
 |------|------|
-| `make test` | M1 协议（12 用例）+ M2 过期（14 用例）原生 socket 自测 |
+| `make test` | M1 协议（12 用例）+ M2 过期（14 用例）+ M3 扩容与 INFO（6 用例）原生 socket 自测，共 32/32 |
+| `make test-wb` | 写缓冲（EPOLLOUT 续发）路径的**字节级完整性**：4MB 大 value + 两次大 bulk pipeline，SHA-256 校验不丢字节、不串序（4 用例，全套 36/36） |
 | `make test-m0` | M0 epoll echo 压测回归（30 并发 × 40 轮） |
 | `make test-prod` | 生产化加固实测：慢客户端 2MB 堆积期并发 PING 延迟 + 30 冷 key 后台回收（输出 p50/p95，p95 > 20ms 判 FAIL） |
-| `bash tests/m1_interop_test.sh` | 真机 redis-cli 互操作验收 |
+| `make test-asan` | AddressSanitizer 构建 + 冒烟：协议/过期/2000-key 扩容负载下确认无内存错误，检出即非零退出 |
+| `bash tests/m1_interop_test.sh` | 真机 redis-cli 互操作验收（含 INFO 计数核对） |
 | `bash tests/m2_interop_test.sh` | redis-cli TTL/过期互操作验收 |
 | `bash tests/pre_push_verify.sh` | 公开前一键验收 + 状态快照 |
+
+### 基准验收记录
+
+见 [`benchmarks/benchmark-result-20261216.md`](benchmarks/benchmark-result-20261216.md) —— 各套件的**原样输出**，
+含运行环境（gcc / python / redis-cli 版本）、复现命令与完整日志，面试时可直接出示。
+
+关键判定口径：
+
+- **p50/p95 阈值**：`make test-prod` 以 p95 ≤ 20ms 为 PASS
+- **哈希表扩容**：负载因子 0.75 触发翻倍重建
+- **定期过期抽样**：每轮 20 key，过期率 > 25% 再采一轮，最多 16 轮（防霸占 CPU）
 
 ## 项目结构
 
@@ -129,13 +142,26 @@ bench_alloc_counter.py  argv 池分配计数器对比（确定性指标，可复
 
 ## 开发状态
 
-M0–M2 已完成：自测 26/26 全绿，真机 redis-cli 互操作与 Redis 7.0.15 语义
-对拍对齐。M3（AOF 持久化）、M4（`redis-benchmark` 对拍）规划中。
+M0–M3 已完成：自测 36/36 全绿（M1 协议 12 + M2 过期 14 + M3 扩容/INFO 6
++ 写缓冲完整性 4），真机 redis-cli 互操作与 Redis 7.0.15 语义对拍对齐。
+M4（AOF 持久化）、M5（`redis-benchmark` 对拍）规划中。
 验收数据由 `tests/` 下的脚本直接产出（`make test-prod` 会打印 p50/p95）。
+
+补上 `make test-wb` 后，写路径的两个真实缺陷被 ASan + SHA-256 断言当场揪出并修复
+（此前只在延迟指标里"看起来正常"）：
+
+- **过期表值未 NUL 结尾** → `strtoll` 越界读 1 字节（ASan 报 `heap-buffer-overflow`）。
+  `set_expire` 改为连同结尾 `'\0'` 一起入库（数据表仍保持二进制安全，不受影响）。
+- **wb 残留时新回复直写 fd** → pipeline + EAGAIN 下第 2 条回复插到第 1 条未发完的
+  字节前面，客户端读到错位数据流。`conn_write` 改为：wb 非空时一律追加排队，
+  由 `EPOLLOUT` 按序续发。
 
 在 M2 基础上完成一轮**生产化加固**：
 
 - **命令调度**：if-else 链 → 命令表 + 哈希 O(1) 路由，新增 `INFO`（共 8 个命令）
+  共实现 8 条命令：`PING / SET / GET / DEL / EXPIRE / TTL / ECHO / INFO`；其中 7 条
+  （PING/SET/GET/DEL/EXPIRE/TTL/INFO）与 redis-cli 7.0.15 交互结果对拍验证，`ECHO`
+  由 Python 自测覆盖（`--pipe` 批量通道用它探活）。
 - **写路径**：`poll` 原地等 → per-Conn 输出缓冲 + `EPOLLOUT` 事件驱动，慢客户端不再拖死主线程
 - **过期**：惰性删除 → 惰性 + 定期抽样扫描（冷 key 内存主动回收）
 - **性能**：协议层 argv 内存池、SDS 键（O(1) 取长度）、xxHash32 替换 djb2

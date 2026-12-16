@@ -90,6 +90,20 @@ static int conn_update_epoll(Conn *c) {
  * 注册 EPOLLOUT 后立即返回 0（不阻塞，调用方继续处理别的连接）；
  * 硬错误返回 -1。 */
 static int conn_write(Conn *c, const char *buf, size_t len) {
+    /* 写缓冲还有残留：新回复必须排到残留字节后面，不能直接写 fd。
+     * 否则 pipeline + EAGAIN 场景下，第 2 条回复会插到第 1 条未发完的
+     * 字节前面，客户端读到的流直接错位（数据损坏）。
+     * 统一追加进 wb，等 EPOLLOUT 时按序续发。 */
+    if (c->wb.len > 0) {
+        if (resp_append(&c->wb, buf, len) < 0) return -1;
+        /* 兜底：wb 有残留就必须挂着 EPOLLOUT，否则这批字节永远不会被续发 */
+        if (!c->want_out) {
+            c->want_out = 1;
+            if (conn_update_epoll(c) < 0) return -1;
+        }
+        return 0;
+    }
+
     size_t off = 0;
     while (off < len) {
         ssize_t n = write(c->fd, buf + off, len - off);
@@ -161,7 +175,11 @@ static int parse_ll_arg(const char *s, long long *out) {
 static void set_expire(const char *key, long long at_ms) {
     char buf[32];
     int n = snprintf(buf, sizeof buf, "%lld", at_ms);
-    dict_set(&g_exp, key, buf, (size_t)n);
+    /* n + 1：把结尾 '\0' 一起存进过期表。
+     * expire_if_needed 用 strtoll 解析，而 strtoll 要求 NUL 结尾；
+     * 若只存 n 字节，strtoll 会越过分配区 1 字节读取（ASan 报 heap-buffer-overflow）。
+     * 注意这与数据表不同：数据表是二进制安全的，不依赖结尾符。 */
+    dict_set(&g_exp, key, buf, (size_t)n + 1);
 }
 
 /* 返回 1 = 已过期并删除（数据表+过期表成对清理）；0 = 有效或不存在 */
@@ -332,7 +350,14 @@ static void cmd_ttl(RespCmd *cmd, RespOut *out) {
 static void cmd_info(RespCmd *cmd, RespOut *out) {
     (void)cmd;
     /* 返回 text 格式统计：key 数、expires 数、累计命令/过期、当前 QPS。
-     * QPS 用两次 INFO 之间的命令增量 ÷ 时间增量估算。 */
+     * QPS 用两次 INFO 之间的命令增量 ÷ 时间增量估算。
+     *
+     * 注意：prev_commands / prev_ms 是**进程级静态量**，不是 per-Conn，
+     * 因此多连接下 instantaneous_qps 的语义是"最近两次任意连接调用 INFO 之间
+     * 的全进程命令增量速率"——窗口由调用方决定，两个客户端交替 INFO 会互相
+     * 挤占窗口，读数偏小/抖动。这与 Redis 的 instantaneous_ops_per_sec 不同
+     * （后者按固定 100ms 周期采样，与调用方解耦）。单连接持续轮询 INFO 时
+     * 语义清晰，本迭代按此口径使用，未做全局采样线程。 */
     static long long prev_commands = 0;
     static long long prev_ms = 0;
     long long now = now_ms();

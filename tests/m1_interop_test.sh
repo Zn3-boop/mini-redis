@@ -39,5 +39,14 @@ echo "== 6. --pipe 批量 RESP =="
 printf 'SET k1 v1\r\nSET k2 v2\r\nGET k1\r\n' | redis-cli -p "$PORT" --pipe 2>&1
 redis-cli -p "$PORT" GET k2
 
+echo "== 7. INFO（第 8 条命令，text 格式 bulk）=="
+redis-cli -p "$PORT" INFO
+
+echo "== 8. INFO 的 keys 计数与真实写入一致 =="
+redis-cli -p "$PORT" SET cnt:1 a >/dev/null
+redis-cli -p "$PORT" SET cnt:2 b >/dev/null
+echo "写入 2 个 cnt:* key 后 INFO 的 keys 字段："
+redis-cli -p "$PORT" INFO | grep -E '^keys:'
+
 echo "== server 日志 =="
 cat "$LOG"
